@@ -21,14 +21,22 @@ _ssh_agent_sock="${_ssh_agent_sock:-${XDG_CACHE_HOME:-$HOME/.cache}/prezto/ssh-a
 
 # Start ssh-agent if not started.
 if [[ ! -S "$SSH_AUTH_SOCK" ]]; then
+  # Shells starting together must share one agent: only one of them asks for a
+  # passphrase, and the others see the key only if it reaches their agent too.
+  mkdir -p "$_ssh_agent_env:h"
+  if zmodload zsh/system 2> /dev/null && : >>! "$_ssh_agent_env.lock"; then
+    zsystem flock -f _ssh_agent_lock "$_ssh_agent_env.lock"
+  fi 2> /dev/null
+
   # Export environment variables.
   source "$_ssh_agent_env" 2> /dev/null
 
   # Start ssh-agent if not started.
   if ! ps -U "$LOGNAME" -o pid,ucomm | grep -q -- "${SSH_AGENT_PID:--1} ssh-agent"; then
-    mkdir -p "$_ssh_agent_env:h"
     eval "$(print -l "${(@)${(f)"$(ssh-agent)"}:#echo *}" | tee "$_ssh_agent_env")"
   fi
+
+  [[ -n "$_ssh_agent_lock" ]] && zsystem flock -u "$_ssh_agent_lock"
 fi
 
 # Create a persistent SSH authentication socket.
@@ -39,13 +47,11 @@ if [[ -S "$SSH_AUTH_SOCK" && "$SSH_AUTH_SOCK" != "$_ssh_agent_sock" ]]; then
   export SSH_AUTH_SOCK="$_ssh_agent_sock"
 fi
 
-# Load the identities the agent lacks, without ever asking for a passphrase.
+# Load the identities the agent lacks.
 #
-# Dozens of shells may start at the same moment (tmux restoring its panes after
-# a reboot). A passphrase typed into one of them does not release the others,
-# which then never reach their first prompt. An identity that cannot be loaded
-# silently is therefore left to the first ssh that needs it (AddKeysToAgent in
-# ssh_config).
+# With Apple's ssh-add this never asks for a passphrase: the login keychain
+# supplies it, or the first ssh that needs the key asks for it and stores it
+# (AddKeysToAgent and UseKeychain in ssh_config). Any other ssh-add asks here.
 function _ssh_load_identities {
   emulate -L zsh
   setopt EXTENDED_GLOB
@@ -53,7 +59,7 @@ function _ssh_load_identities {
   local agent_list identity key_type key_blob rest line
   local -a patterns identities missing public_keys
   local -A fingerprints
-  local -i agent_status index
+  local -i agent_status index apple=0
 
   agent_list="$(ssh-add -l 2> /dev/null < /dev/null)"
   agent_status=$?
@@ -104,12 +110,13 @@ function _ssh_load_identities {
   # Apple's ssh-add keeps passphrases in the login keychain. This loads every
   # key that has one there, never prompts, and exits 0 even if there was none.
   if [[ "$OSTYPE" == darwin* && "$commands[ssh-add]" == /usr/bin/ssh-add ]]; then
+    apple=1
     ssh-add --apple-load-keychain > /dev/null 2>&1 < /dev/null
     agent_list="$(ssh-add -l 2> /dev/null < /dev/null)"
     _ssh_find_missing
   fi
 
-  # What remains can only be loaded if it has no passphrase. Neither stdin from
+  # Load what has no passphrase, without asking for the others. Neither stdin from
   # /dev/null nor SSH_ASKPASS_REQUIRE=never prevents the prompt: ssh-add then
   # opens /dev/tty. Forcing an askpass program that fails does. OpenSSH before
   # 8.4 ignores SSH_ASKPASS_REQUIRE, but uses askpass if DISPLAY is set and stdin
@@ -117,7 +124,60 @@ function _ssh_load_identities {
   if (( $#missing )); then
     DISPLAY="${DISPLAY:-none}" SSH_ASKPASS="${commands[false]:-/bin/false}" \
       SSH_ASKPASS_REQUIRE=force ssh-add $missing > /dev/null 2>&1 < /dev/null
+    (( apple )) || _ssh_ask_missing
   fi
+}
+
+# Asks for the passphrases of the identities still missing, in one shell at a
+# time. When tmux restores its panes, dozens of shells get here at once, and a
+# passphrase typed into one would not release the others from their prompts.
+function _ssh_ask_missing {
+  local askpass lock="${XDG_CACHE_HOME:-$HOME/.cache}/prezto/ssh-add.lock"
+  local -i timeout=0
+
+  [[ -o interactive ]] || return
+  if [[ -n "$SSH_ASKPASS" && -x "${commands[$SSH_ASKPASS]:-$SSH_ASKPASS}" ]]; then
+    case "$SSH_ASKPASS_REQUIRE" in
+      (never) ;;
+      (force) askpass=yes ;;
+      (*) askpass="$DISPLAY$WAYLAND_DISPLAY" ;;
+    esac
+  fi
+  [[ -n "$askpass" || -t 0 ]] || return
+
+  # The subshell holds the lock, so that it is released however ssh-add ends.
+  # Interrupting it can also abort the rest of this function, and a lock held by
+  # the shell itself would then last as long as the shell.
+  (
+    mkdir -p "$lock:h"
+    if zmodload zsh/system && : >> "$lock"; then
+      # Before 5.3, a timeout of 0 means to wait forever.
+      autoload -Uz is-at-least
+      is-at-least 5.3 || timeout=1
+      zsystem flock -t $timeout "$lock" || exit
+    fi 2> /dev/null
+
+    # Another shell may have been given the passphrase in the meantime.
+    agent_list="$(ssh-add -l 2> /dev/null < /dev/null)"
+    agent_status=$?
+    _ssh_find_missing
+
+    # A key without a known fingerprint always looks missing. Asking for it is
+    # only right as long as the agent is empty.
+    if (( agent_status == 0 )); then
+      for identity in $missing; do
+        [[ -n "$fingerprints[$identity]" ]] || missing=("${(@)missing:#$identity}")
+      done
+    fi
+    (( $#missing )) || exit
+
+    # ssh-add only turns to an askpass program if stdin is not a terminal.
+    if [[ -n "$askpass" ]]; then
+      ssh-add $missing < /dev/null 2> /dev/null
+    else
+      ssh-add $missing 2> /dev/null
+    fi
+  )
 }
 
 # Sets the caller's 'missing' from its 'identities', 'fingerprints' and
@@ -125,7 +185,8 @@ function _ssh_load_identities {
 function _ssh_find_missing {
   # A certificate is listed under the fingerprint of its key, but does not stand
   # in for it on a server that knows only the key.
-  local -a held=(${${${(f)agent_list}:#*-CERT\)}#* })
+  local -a held
+  held=(${${${(f)agent_list}:#*-CERT\)}#* })
   held=(${held%% *})
 
   missing=()
@@ -137,5 +198,5 @@ function _ssh_find_missing {
 _ssh_load_identities "$_ssh_dir"
 
 # Clean up.
-unfunction _ssh_{load_identities,find_missing}
-unset _ssh_dir _ssh_agent_{env,sock}
+unfunction _ssh_{load_identities,find_missing,ask_missing}
+unset _ssh_dir _ssh_agent_{env,sock,lock}
