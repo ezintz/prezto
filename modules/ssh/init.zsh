@@ -39,38 +39,103 @@ if [[ -S "$SSH_AUTH_SOCK" && "$SSH_AUTH_SOCK" != "$_ssh_agent_sock" ]]; then
   export SSH_AUTH_SOCK="$_ssh_agent_sock"
 fi
 
-# Load identities.
-if [[ ${(@M)${(f)"$(ssh-add -l 2>&1)"}:#The agent has no identities*} ]]; then
-  # Apple's ssh-add keeps passphrases in the login keychain, and loading from
-  # there never prompts. When the keychain holds none, the prompt is left to the
-  # first ssh that needs a key (AddKeysToAgent and UseKeychain in ssh_config):
-  # after a reboot dozens of restored shells find the agent empty at the same
-  # moment, and a passphrase typed into one does not release the others, which
-  # then never reach their first prompt.
+# Load the identities the agent lacks, without ever asking for a passphrase.
+#
+# Dozens of shells may start at the same moment (tmux restoring its panes after
+# a reboot). A passphrase typed into one of them does not release the others,
+# which then never reach their first prompt. An identity that cannot be loaded
+# silently is therefore left to the first ssh that needs it (AddKeysToAgent in
+# ssh_config).
+function _ssh_load_identities {
+  emulate -L zsh
+  setopt EXTENDED_GLOB
+
+  local agent_list identity key_type key_blob rest line
+  local -a patterns identities missing public_keys
+  local -A fingerprints
+  local -i agent_status index
+
+  agent_list="$(ssh-add -l 2> /dev/null < /dev/null)"
+  agent_status=$?
+
+  # 1 is an agent without identities, 2 an agent out of reach.
+  (( agent_status > 1 )) && return
+
+  # sshd sets SSH_AUTH_SOCK but not SSH_AGENT_PID when it forwards an agent.
+  # Topping up one that is in use would hand this host's keys to the machine the
+  # user connected from.
+  if (( agent_status == 0 )) && [[ -n "$SSH_CONNECTION" && -z "$SSH_AGENT_PID" ]]; then
+    return
+  fi
+
+  zstyle -a ':prezto:module:ssh:load' identities 'patterns'
+  if (( ! $#patterns )); then
+    # The files ssh-add loads when it is given none.
+    patterns=(id_rsa id_ecdsa id_ecdsa_sk id_ed25519 id_ed25519_sk)
+  fi
+
+  # A pattern such as id_* also matches the public halves.
+  identities=("$1"/${^~patterns}(N))
+  identities=(${(u)identities:#*.pub})
+
+  # A single ssh-keygen covers every .pub file. It skips lines it cannot parse,
+  # so the comment is replaced by an index that tells whose fingerprint it is.
+  for (( index = 1; index <= $#identities; index++ )); do
+    identity="$identities[index]"
+    if [[ -r "$identity.pub" ]] && read -r key_type key_blob rest < "$identity.pub"; then
+      public_keys+=("$key_type $key_blob $index")
+    else
+      # Only the OpenSSH key format has a readable public part. An encrypted PEM
+      # key yields nothing, and counts as missing.
+      line="$(ssh-keygen -lf "$identity" 2> /dev/null < /dev/null)"
+      fingerprints[$identity]="${${line#* }%% *}"
+    fi
+  done
+  if (( $#public_keys )); then
+    for line in ${(f)"$(print -rl -- $public_keys | ssh-keygen -lf - 2> /dev/null)"}; do
+      line="${line#* }"
+      fingerprints[$identities[${${line#* }%% *}]]="${line%% *}"
+    done
+  fi
+
+  _ssh_find_missing
+  (( agent_status == 0 && ! $#missing )) && return
+
+  # Apple's ssh-add keeps passphrases in the login keychain. This loads every
+  # key that has one there, never prompts, and exits 0 even if there was none.
   if [[ "$OSTYPE" == darwin* && "$commands[ssh-add]" == /usr/bin/ssh-add ]]; then
-    ssh-add --apple-load-keychain < /dev/null 2> /dev/null
-  else
-    _ssh_load=1
+    ssh-add --apple-load-keychain > /dev/null 2>&1 < /dev/null
+    agent_list="$(ssh-add -l 2> /dev/null < /dev/null)"
+    _ssh_find_missing
   fi
-fi
-if (( _ssh_load )); then
-  zstyle -a ':prezto:module:ssh:load' identities '_ssh_identities'
-  # ssh-add has strange requirements for running SSH_ASKPASS, so we duplicate
-  # them here. Essentially, if the other requirements are met, we redirect stdin
-  # from /dev/null in order to meet the final requirement.
-  #
-  # From ssh-add(1):
-  # If ssh-add needs a passphrase, it will read the passphrase from the current
-  # terminal if it was run from a terminal. If ssh-add does not have a terminal
-  # associated with it but DISPLAY and SSH_ASKPASS are set, it will execute the
-  # program specified by SSH_ASKPASS and open an X11 window to read the
-  # passphrase.
-  if [[ -n "$DISPLAY" && -x "$SSH_ASKPASS" ]]; then
-    ssh-add ${_ssh_identities:+$_ssh_dir/${^~_ssh_identities[@]}} < /dev/null 2> /dev/null
-  else
-    ssh-add ${_ssh_identities:+$_ssh_dir/${^~_ssh_identities[@]}} 2> /dev/null
+
+  # What remains can only be loaded if it has no passphrase. Neither stdin from
+  # /dev/null nor SSH_ASKPASS_REQUIRE=never prevents the prompt: ssh-add then
+  # opens /dev/tty. Forcing an askpass program that fails does. OpenSSH before
+  # 8.4 ignores SSH_ASKPASS_REQUIRE, but uses askpass if DISPLAY is set and stdin
+  # is not a terminal.
+  if (( $#missing )); then
+    DISPLAY="${DISPLAY:-none}" SSH_ASKPASS="${commands[false]:-/bin/false}" \
+      SSH_ASKPASS_REQUIRE=force ssh-add $missing > /dev/null 2>&1 < /dev/null
   fi
-fi
+}
+
+# Sets the caller's 'missing' from its 'identities', 'fingerprints' and
+# 'agent_list'.
+function _ssh_find_missing {
+  # A certificate is listed under the fingerprint of its key, but does not stand
+  # in for it on a server that knows only the key.
+  local -a held=(${${${(f)agent_list}:#*-CERT\)}#* })
+  held=(${held%% *})
+
+  missing=()
+  for identity in $identities; do
+    (( ${held[(Ie)${fingerprints[$identity]:-unknown}]} )) || missing+=("$identity")
+  done
+}
+
+_ssh_load_identities "$_ssh_dir"
 
 # Clean up.
-unset _ssh_{dir,identities,load} _ssh_agent_{env,sock}
+unfunction _ssh_{load_identities,find_missing}
+unset _ssh_dir _ssh_agent_{env,sock}
