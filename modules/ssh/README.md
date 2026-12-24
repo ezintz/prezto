@@ -13,6 +13,17 @@ _`${ZDOTDIR:-$HOME}/.zpreztorc`_:
 zstyle ':prezto:module:ssh:load' identities 'id_rsa' 'id_dsa' 'id_github'
 ```
 
+On macOS with Apple's `ssh-add` this setting is not used: identities whose
+passphrase is in the login keychain are loaded, and a shell never prompts for
+one at startup. To be asked on first use instead, and have the passphrase kept
+in the keychain, add this to _`~/.ssh/config`_:
+
+```
+Host *
+  AddKeysToAgent yes
+  UseKeychain yes
+```
+
 ## Authors
 
 _The authors of this module should be contacted via the [issue tracker][3]._
