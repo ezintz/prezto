@@ -109,3 +109,6 @@ fi
 
 # Source machine-local interactive config (aliases, paths) — not tracked in repo.
 source "${XDG_CONFIG_HOME:-$HOME/.config}/dotfiles/zshrc" 2>/dev/null || :
+
+# Unity CLI
+[[ -r "$HOME/.unity/env" ]] && . "$HOME/.unity/env"
