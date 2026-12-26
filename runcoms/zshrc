@@ -112,3 +112,17 @@ source "${XDG_CONFIG_HOME:-$HOME/.config}/dotfiles/zshrc" 2>/dev/null || :
 
 # Unity CLI
 [[ -r "$HOME/.unity/env" ]] && . "$HOME/.unity/env"
+
+# The shell an agent runs commands in gets no lazily loaded function that hides
+# a command, and no one-letter alias. Claude Code copies functions and aliases
+# into every shell it starts, but not fpath: Prezto's `make` and `diff` wrappers
+# then fail with "function definition file not found" instead of running the
+# program, and `k() { … }` in a script is a parse error while `k` is an alias.
+# Last, so that aliases from the files sourced above are covered too.
+if [[ -n $CLAUDECODE || -n $CODEX_THREAD_ID ]]; then
+  for _name in ${(k)functions}; do
+    [[ $functions[$_name] == *'autoload -X'* ]] && (( $+commands[$_name] )) && unfunction $_name
+  done
+  unset _name
+  unalias -m '?'
+fi
