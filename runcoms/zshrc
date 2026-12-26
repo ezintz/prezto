@@ -6,7 +6,8 @@
 #
 
 # In cmux, hand the terminal to a per-tab tmux session that survives cmux
-# restarts and reboots; returns without doing anything anywhere else.
+# restarts and reboots; returns without doing anything anywhere else. zshenv
+# already attached if a tmux server was running; this pass starts one.
 source "${ZDOTDIR:-$HOME}/.dotfiles/tmux/cmux.zsh" 2>/dev/null
 
 # Source Prezto.
@@ -14,7 +15,6 @@ if [[ -s "${ZDOTDIR:-$HOME}/.dotfiles/prezto/init.zsh" ]]; then
   source "${ZDOTDIR:-$HOME}/.dotfiles/prezto/init.zsh"
 fi
 
-# The shell an agent runs commands in (Claude Code sets CLAUDECODE, Codex
 # Inside tmux a modified key arrives as a CSI u sequence (tmux/tmux.conf sets
 # extended-keys to always, for Claude Code), which zsh has no binding for: it
 # ran the prefix as some other key and typed the rest, so a held Shift+Backspace
@@ -41,6 +41,7 @@ fi
   done
 }
 
+# The shell an agent runs commands in (Claude Code sets CLAUDECODE, Codex
 # CODEX_THREAD_ID) behaves like the bash those commands are written for; each
 # difference failed there silently rather than with an error:
 # - CLOBBER: the directory module turns it off, and a refused `> file` only
@@ -67,11 +68,26 @@ fi
 if [[ -n $TMUX_PANE && -z $CLAUDECODE ]]; then
   _claude_resume() {
     add-zsh-hook -d precmd _claude_resume
+    # After a reboot this shell reaches its first prompt seconds before the
+    # restore has written which conversation belongs to it, and it looks only
+    # once. The tab that restores holds this lock until all of that is on disk
+    # (tmux/cmux.zsh in the dotfiles); wait for it, half a minute at most. With
+    # no restore running nobody holds it, and the try returns at once.
+    local lock=~/.local/share/tmux/resurrect/cmux-restore.lock held
+    if [[ -e $lock ]] && zmodload zsh/system 2>/dev/null; then
+      zsystem flock -r -t 30 -i 0.1 -f held $lock 2>/dev/null && zsystem flock -u $held
+    fi
     local file=~/.local/share/tmux/resurrect/claude-resume/${${(s:,:)TMUX}[2]}-${TMUX_PANE#%}
     [[ -r $file ]] || return 0
     local id=$(<$file)
     command rm -f -- $file
-    [[ -n $id ]] && claude --resume $id
+    [[ -n $id ]] || return 0
+    # Until the prompt Ctrl+C is off and the terminal does not show what is typed
+    # (tmux/cmux.zsh), and Claude and all it starts would inherit that.
+    trap - INT
+    unsetopt posix_traps
+    command stty echo
+    claude --resume $id
   }
   autoload -Uz add-zsh-hook
   add-zsh-hook precmd _claude_resume
@@ -93,3 +109,20 @@ fi
 
 # Source machine-local interactive config (aliases, paths) — not tracked in repo.
 source "${XDG_CONFIG_HOME:-$HOME/.config}/dotfiles/zshrc" 2>/dev/null || :
+
+# Unity CLI
+[[ -r "$HOME/.unity/env" ]] && . "$HOME/.unity/env"
+
+# The shell an agent runs commands in gets no lazily loaded function that hides
+# a command, and no one-letter alias. Claude Code copies functions and aliases
+# into every shell it starts, but not fpath: Prezto's `make` and `diff` wrappers
+# then fail with "function definition file not found" instead of running the
+# program, and `k() { … }` in a script is a parse error while `k` is an alias.
+# Last, so that aliases from the files sourced above are covered too.
+if [[ -n $CLAUDECODE || -n $CODEX_THREAD_ID ]]; then
+  for _name in ${(k)functions}; do
+    [[ $functions[$_name] == *'autoload -X'* ]] && (( $+commands[$_name] )) && unfunction $_name
+  done
+  unset _name
+  unalias -m '?'
+fi

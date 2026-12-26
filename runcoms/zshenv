@@ -5,6 +5,14 @@
 #   Sorin Ionescu <sorin.ionescu@gmail.com>
 #
 
+# In cmux, attach this tab to its tmux session before anything else loads: this
+# shell only waits for tmux. Starting the server, when none runs yet, is left to
+# the call at the top of zshrc. The shell inside that session runs it once too,
+# to look after keys typed before its prompt.
+if [[ -o interactive && -n $CMUX_SHELL_INTEGRATION_DIR ]]; then
+  source "${ZDOTDIR:-$HOME}/.dotfiles/tmux/cmux.zsh" early 2>/dev/null
+fi
+
 # Ensure that a non-login, non-interactive shell has a defined environment.
 if [[ ( "$SHLVL" -eq 1 && ! -o LOGIN ) && -s "${ZDOTDIR:-$HOME}/.zprofile" ]]; then
   source "${ZDOTDIR:-$HOME}/.zprofile"
